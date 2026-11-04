@@ -85,6 +85,26 @@ Everything stays on your computer. So that Mission control and session tabs can 
 
 ## Install
 
+### Install with an agent
+
+Paste this into Claude Code and it does the install for you. You only step in to answer its question and reload at the end.
+
+```text
+Install the Progress Board plugin for me from https://github.com/subh05sus/claude-progress-board. Read its README first.
+
+1. Check that `claude --version` works. If it doesn't, tell me how to get Claude Code and stop.
+2. Run `claude plugin list`. If progress-board is already installed, run `claude plugin update` on it instead of
+   installing it again. Otherwise run:
+   claude plugin install progress-board --marketplace subh05sus/claude-progress-board --scope user
+3. Run `claude plugin list` again and confirm that progress-board is enabled.
+4. Ask me whether I want Reply to selection, which needs Claude Code's fullscreen mode. Only if I say yes, set
+   "tui": "fullscreen" in ~/.claude/settings.json and leave everything else in that file as it is.
+5. Finish by telling me to run /reload-plugins, then what to try: /progress opens the dashboard, /sessions opens
+   Mission control, and the bar appears under the prompt on any task with 3 or more steps.
+```
+
+### Install by hand
+
 At the prompt of a Claude Code terminal session:
 
 ```
@@ -101,7 +121,7 @@ claude plugin install progress-board --marketplace subh05sus/claude-progress-boa
 
 In the Claude desktop app, where `/plugin` doesn't run: click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `subh05sus/claude-progress-board`, then **Add plugin**.
 
-Sessions that were already open pick it up after a restart.
+Sessions that were already open pick it up after `/reload-plugins` or a restart.
 
 ## Requirements
 
