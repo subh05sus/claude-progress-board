@@ -6,6 +6,13 @@ export type Step = {
   status: StepStatus
   startedAt?: number
   doneAt?: number
+  notes?: StepNote[]
+  summary?: string
+}
+
+export type StepNote = {
+  at: number
+  text: string
 }
 
 export type Plan = {
@@ -45,6 +52,19 @@ export type MissionEntry = {
   step?: number
   startedAt?: number
   finishedAt?: number
+  // What another session's tab draws; absent from a session on an older version.
+  plan?: Plan
+  fileCount?: number
+  commandCount?: number
+  recent?: ActivityItem[]
+}
+
+// The last message sent from a session tab. `count` starts the field afresh after a send.
+export type SendStatus = {
+  to: string
+  text: string
+  isOk: boolean
+  count: number
 }
 
 export type SessionSelf = { id: string; project: string }
@@ -94,6 +114,9 @@ declare module 'claude-code' {
       self: Shaped<SessionSelf | null>
       isWorking: boolean
       hud: Shaped<Hud>
+      selection: string | null
+      selectionQuoted: string | null
+      sendStatus: SendStatus | null
     }
   }
 }

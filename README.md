@@ -21,7 +21,10 @@ A live progress dashboard inside the Claude Code terminal. Instead of asking Cla
   - `Context ████░░░░░░ 42% │ Usage ░░░░░░░░░░ 2% (resets in 4h 51m) | Weekly ██░░░░░░░░ 23% (resets in 6d 6h)`: context used (yellow from 70%, red from 85%, with the token count shown from 85%), and your plan's 5-hour and weekly limits with their reset times (a spend limit too, on a gateway). At a limit it reads `⚠ Limit reached`.
   - Running subagents (`◐ Explore [haiku-4.5]: Find the auth routes (12s)`) and the todo in progress (`▸ Fix the table (1/3)`) when there are any.
 - **Mission control**: the **Sessions** button (or `/sessions`) opens a panel listing every open Claude Code session on your computer: project, current task, progress, the step it's on, and whether it's working, waiting for you, done or idle. Each session shares its state through the plugin's own store, so nothing leaves your machine.
+- **Step details**: click a step in the dashboard and it opens in a new tab: status, timing and effort, Claude's summary of what it did, and a timeline of its notes with times. Steps with details show a `✎`.
+- **Session tabs**: click a session in Mission control and its live dashboard opens in a new tab, with its own clickable steps and a box to send that session a message. Your message reaches it as coming from another session, so Claude there may weigh it rather than simply obey it.
 - **`/progress`**: opens or closes the dashboard any time, even while Claude is working.
+- **Reply to selection**: select text in the conversation with the mouse and a **Reply to selection** button appears above the prompt. Press it, or run `/quote`, and the text lands in your prompt as a `> quote`, ready to reply under. It needs Claude Code's fullscreen mode (`"tui": "fullscreen"` in settings).
 - **Opens by itself** when Claude starts a task with 3 or more steps, if the terminal is wide enough (about 144 columns); otherwise use the button or `/progress`.
 
 ## How the % works

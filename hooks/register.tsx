@@ -25,6 +25,7 @@ import {
   shortModel,
   updateTask,
 } from './hud'
+import { pollSelection, quoteSelection, SELECTION_POLL_MS } from './reply'
 
 const PLUGIN = 'progress-board'
 const PANE = 'progress'
@@ -43,11 +44,20 @@ const CHECK_IN_MS = 5 * 60 * 1000
 const AUTO_OPEN_MIN_STEPS = 3
 const TICK_MS = 2000
 const RECENT_MAX = 40
+const NOTE_MAX = 500
+const NOTES_PER_STEP = 20
+const SUMMARY_MAX = 800
+const RECENT_SHARED = 3
+const RECENT_TEXT_SHARED = 160
+const STEP_PANE = /^step-(\d+)$/
+const SESSION_PANE = /^session-(.+)$/
+const SESSION_STEP_PANE = /^sstep-(\d+)-(.+)$/
 
 const EMPTY_ACTIVITY: Activity = { files: [], commands: 0, recent: [] }
 
 // Change a shape tag when that value's fields change: it declines what an
-// earlier version stored, which outlives a reload.
+// earlier version stored, which outlives a reload. Optional fields added to a
+// value keep its tag, so a board in progress survives the update.
 const planAtom = atom({ plugin: 'progress-board', key: 'plan' } as const, null, { shape: 'plan-1' })
 const activityAtom = atom({ plugin: 'progress-board', key: 'activity' } as const, EMPTY_ACTIVITY, {
   shape: 'activity-1',
@@ -57,6 +67,8 @@ const sessionsAtom = atom({ plugin: 'progress-board', key: 'sessions' } as const
 const selfAtom = atom({ plugin: 'progress-board', key: 'self' } as const, null, { shape: 'self-1' })
 const workingAtom = atom({ plugin: 'progress-board', key: 'isWorking' } as const, false)
 const hudAtom = atom({ plugin: 'progress-board', key: 'hud' } as const, { agents: [], todos: [] } as Hud, { shape: 'hud-1' })
+const selectionAtom = atom({ plugin: 'progress-board', key: 'selection' } as const, null)
+const sendStatusAtom = atom({ plugin: 'progress-board', key: 'sendStatus' } as const, null)
 
 type Action = 'plan' | 'start' | 'done' | 'skip' | 'add' | 'note' | 'finish'
 
@@ -66,13 +78,15 @@ type ProgressArgs = {
   steps?: Array<{ title?: string; weight?: number }>
   step?: number
   note?: string
+  summary?: string
 }
 
 const GUIDE = `# Progress board
 The user watches a live progress panel instead of asking you for status. Drive it with the \`${TOOL_FULL}\` tool:
 - Before starting any task with 3 or more distinct steps (or one likely to take more than a few minutes), call it with action "plan": a short title and 3-10 steps, each at most 45 characters and named by its outcome, with a weight of 1-5 for relative effort.
 - Call "start" with the step number when you begin a step, and "done" when it is finished and verified; the next pending step starts by itself. Use "skip" for a step no longer needed and "add" when new steps appear.
-- Use "note" sparingly, for a one-line milestone or decision the user should see (at most 80 characters).
+- Use "note" sparingly, for a milestone or decision the user should see (a sentence or two). It is saved with its time on the step in progress, or on the one you name with "step".
+- With "done", pass "summary": one to three sentences on what you did and why. The user reads it by clicking the step.
 - Call "finish" when the whole task is complete.
 - Never mark a step done before it is actually done. Don't mention the panel in replies, and don't use it for quick questions or single-step tasks.
 - If the user asks how far along you are, update the board first, then answer briefly.`
@@ -101,8 +115,15 @@ const INPUT_SCHEMA = {
         required: ['title'],
       },
     },
-    step: { type: 'integer', description: 'For start/done/skip: the 1-based step number.' },
-    note: { type: 'string', description: 'Optional one-line note shown in the Recent feed.' },
+    step: {
+      type: 'integer',
+      description: 'For start/done/skip: the 1-based step number. For note: the step to save it on (default: the step in progress).',
+    },
+    note: { type: 'string', description: `Optional note, saved with its time on the step and shown in the Recent feed (at most ${NOTE_MAX} characters).` },
+    summary: {
+      type: 'string',
+      description: `For done: one to three sentences on what you did and why, shown when the user clicks the step (at most ${SUMMARY_MAX} characters).`,
+    },
   },
   required: ['action'],
 }
@@ -211,6 +232,42 @@ const isPaneOpen = async ($: EngineInterface, id = PANE) => (await $.ui.panes())
 
 const openMission = ($: EngineInterface) => $.ui.open({ id: MISSION, title: 'Mission control' })
 
+const stepTabTitle = (n: number, title: string) => `${n} · ${clip(title, 18)}`
+
+const openStep = (plan: Plan, i: number, $: EngineInterface) =>
+  $.ui.open({ id: `step-${i + 1}`, title: stepTabTitle(i + 1, plan.steps[i]!.title) })
+
+const openSession = (entry: MissionEntry, $: EngineInterface) =>
+  $.ui.open({ id: `session-${entry.id}`, title: clip(entry.project, 22) })
+
+const openSessionStep = (entry: MissionEntry, plan: Plan, i: number, $: EngineInterface) =>
+  $.ui.open({ id: `sstep-${i + 1}-${entry.id}`, title: `${clip(entry.project, 10)} ${stepTabTitle(i + 1, plan.steps[i]!.title)}` })
+
+// A new plan has new steps: the tabs of the old ones would show the wrong step.
+const closeStepTabs = async ($: EngineInterface) => {
+  for (const pane of await $.ui.panes()) {
+    if (STEP_PANE.test(pane.id)) await $.ui.close({ id: pane.id })
+  }
+}
+
+// Which step a note or summary belongs to: the one named, else the one in progress, else the last.
+const targetStep = (args: ProgressArgs, steps: Step[]) => {
+  if (args.step !== undefined) return args.step - 1
+  const working = steps.findIndex(s => s.status === 'working')
+  return working === -1 ? steps.length - 1 : working
+}
+
+const withDetails = (steps: Step[], i: number, at: number, note?: string, summary?: string): Step[] =>
+  steps.map((s, j) =>
+    j !== i
+      ? s
+      : {
+          ...s,
+          ...(note && { notes: [...(s.notes ?? []), { at, text: note.trim().slice(0, NOTE_MAX) }].slice(-NOTES_PER_STEP) }),
+          ...(summary && { summary: summary.trim().slice(0, SUMMARY_MAX) }),
+        },
+  )
+
 // ── Mission control: every open session publishes itself to the shared store ──
 
 type MissionStatus = 'working' | 'waiting' | 'done' | 'idle'
@@ -233,6 +290,7 @@ async function publishSelf($: EngineInterface) {
   if (self === null) return
   const plan = await read($, planAtom)
   const working = plan ? plan.steps.findIndex(s => s.status === 'working') : -1
+  const activity = await read($, activityAtom)
   const entry: MissionEntry = {
     id: self.id,
     project: self.project,
@@ -248,7 +306,17 @@ async function publishSelf($: EngineInterface) {
       finishedAt: plan.finishedAt,
     }),
   }
-  await $.store.set(STORE_PREFIX + self.id, entry)
+  // The details another session's tab draws. Too big for the store, the summary above still goes.
+  const shared: MissionEntry = plan
+    ? {
+        ...entry,
+        plan,
+        fileCount: activity.files.length,
+        commandCount: activity.commands,
+        recent: activity.recent.slice(-RECENT_SHARED).map(item => ({ ...item, text: clip(item.text, RECENT_TEXT_SHARED) })),
+      }
+    : entry
+  await $.store.set(STORE_PREFIX + self.id, shared).catch(() => $.store.set(STORE_PREFIX + self.id, entry))
 }
 
 async function refreshSessions($: EngineInterface) {
@@ -327,6 +395,9 @@ async function handleProgress($: EngineInterface, args: ProgressArgs) {
     case 'note': {
       if (current === null) return fail('no plan yet; call with action "plan" first.')
       if (!args.note) return fail('"note" needs a note.')
+      if (args.step !== undefined && (args.step < 1 || args.step > current.steps.length)) {
+        return fail(`step must be 1-${current.steps.length}.`)
+      }
       next = { ...current, updatedAt: now }
       break
     }
@@ -343,6 +414,12 @@ async function handleProgress($: EngineInterface, args: ProgressArgs) {
       return fail('action must be one of plan, start, done, skip, add, note, finish.')
   }
 
+  if (args.note || args.summary) {
+    const detailArgs = args.action === 'plan' || args.action === 'add' || args.action === 'finish' ? { ...args, step: undefined } : args
+    next = { ...next, steps: withDetails(next.steps, targetStep(detailArgs, next.steps), now, args.note, args.summary) }
+  }
+
+  if (args.action === 'plan') await closeStepTabs($)
   await update($, planAtom, () => next)
   if (recent) await addRecent($, { at: now, kind: 'Step', text: recent })
   if (args.note) await addRecent($, { at: now, kind: 'Note', text: args.note.trim().slice(0, 120) })
@@ -519,6 +596,243 @@ function drawHud(Box: Ui['Box'], Text: Ui['Text'], hud: Hud, now: number) {
   )
 }
 
+type Dashboard = {
+  plan: Plan
+  fileCount: number
+  commandCount: number
+  recent: ActivityItem[]
+  now: number
+  cols: number
+  rows: number
+  onStep: (i: number) => unknown
+}
+
+const padding = (n: number) => ' '.repeat(Math.max(0, n))
+
+const stepColor = (s: Step) => (s.status === 'done' ? 'success' : s.status === 'working' ? 'claude' : undefined)
+
+function drawDashboard(Box: Ui['Box'], Text: Ui['Text'], Button: Ui['Button'], d: Dashboard) {
+  const { plan, now, cols, rows } = d
+  const pct = percentOf(plan)
+  const eta = etaOf(plan, now)
+  const isDone = plan.finishedAt !== undefined
+  const elapsed = (plan.finishedAt ?? now) - plan.startedAt
+  const inner = Math.max(20, cols - 2)
+  const barWidth = Math.max(10, Math.min(40, inner - 6))
+  const textWidth = Math.max(10, inner - 20)
+  const titleWidth = Math.max(8, inner - 12 - 2)
+
+  const summary = isDone
+    ? `${countDone(plan)} of ${plan.steps.length} steps · done in ${fmtDur(elapsed)}`
+    : `${countDone(plan)} of ${plan.steps.length} steps · ${fmtDur(elapsed)} elapsed` +
+      (eta === undefined ? '' : eta > 0 ? ` · ~${fmtDur(eta)} left` : ' · running over')
+
+  // What the working step is doing right now: the last command or edit since it started.
+  const workingStep = plan.steps.find(s => s.status === 'working')
+  const lastAction = workingStep
+    ? [...d.recent].reverse().find(r => r.at >= (workingStep.startedAt ?? 0) && r.kind !== 'Note' && r.kind !== 'Step')
+    : undefined
+  const running = lastAction ? `${lastAction.kind === 'Bash' ? 'running' : 'editing'}: ${recentText(lastAction)}` : undefined
+
+  // Fit the height: drop the connector lines first when the pane is short.
+  const recent = d.recent.slice(-3).reverse()
+  const fixedRows = 6 + (recent.length > 0 ? recent.length + 2 : 0) + 2 + (running ? 1 : 0)
+  const hasConnectors = fixedRows + plan.steps.length * 2 + 1 <= rows
+
+  return (
+    <Box flexDirection="column" paddingX={1}>
+      <Text bold wrap="truncate-end">
+        {plan.title}
+      </Text>
+      <Box flexDirection="row" gap={1}>
+        <Text color={isDone ? 'success' : 'claude'}>{bar(pct, barWidth)}</Text>
+        <Text bold>{pct}%</Text>
+      </Box>
+      <Text dimColor wrap="truncate-end">
+        {summary}
+      </Text>
+
+      <Box flexDirection="column" marginTop={1}>
+        {plan.steps.map((s, i) => {
+          const isWorking = s.status === 'working'
+          const isQuiet = s.status === 'pending' || s.status === 'skipped'
+          const time = stepTime(s, now)
+          const timeText = time === '' ? '' : isWorking ? `${time}…` : time
+          const hasDetails = Boolean(s.summary) || (s.notes?.length ?? 0) > 0
+          const shown = clip(s.title, titleWidth)
+          return (
+            <Box key={`step-${i}`} flexDirection="column">
+              <Button key={`open-step-${i}`} plain label={`Step ${i + 1}: ${s.title}`} onPress={() => d.onStep(i)}>
+                <Text color={stepColor(s)} dimColor={isQuiet}>
+                  {STEP_ICON[s.status]}
+                </Text>
+                <Text>{'  '}</Text>
+                <Text bold={isWorking} dimColor={isQuiet} strikethrough={s.status === 'skipped'}>
+                  {shown}
+                </Text>
+                <Text color="suggestion">{hasDetails ? ' ✎' : '  '}</Text>
+                <Text>{padding(titleWidth - shown.length + 9 - timeText.length)}</Text>
+                <Text dimColor={!isWorking} color={isWorking ? 'claude' : undefined} tabular>
+                  {timeText}
+                </Text>
+              </Button>
+              {isWorking && running && (
+                <Box flexDirection="row">
+                  <Box width={3} flexShrink={0}>
+                    <Text dimColor>│</Text>
+                  </Box>
+                  <Text dimColor wrap="truncate-end">
+                    └ {clip(running, textWidth)}
+                  </Text>
+                </Box>
+              )}
+              {hasConnectors && <Text dimColor>│</Text>}
+            </Box>
+          )
+        })}
+        <Box flexDirection="row">
+          <Box width={3} flexShrink={0}>
+            <Text color={isDone ? 'success' : undefined} dimColor={!isDone}>
+              {isDone ? '✔' : '○'}
+            </Text>
+          </Box>
+          <Text dimColor={!isDone} color={isDone ? 'success' : undefined}>
+            Done
+          </Text>
+        </Box>
+      </Box>
+      <Text dimColor wrap="truncate-end">
+        Click a step for its notes and details
+      </Text>
+
+      {recent.length > 0 && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text bold>Recent</Text>
+          {recent.map((item, i) => (
+            <Box key={`recent-${i}`} flexDirection="row">
+              <Box width={7} flexShrink={0}>
+                <Text dimColor tabular>
+                  {fmtClock(item.at)}
+                </Text>
+              </Box>
+              <Box width={6} flexShrink={0}>
+                <Text color={item.kind === 'Note' ? 'suggestion' : item.kind === 'Step' ? 'claude' : undefined} dimColor={item.kind !== 'Note' && item.kind !== 'Step'}>
+                  {item.kind}
+                </Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1}>
+                <Text wrap="truncate-end">{clip(recentText(item), textWidth)}</Text>
+              </Box>
+              {item.isOk === false && (
+                <Box width={2} flexShrink={0}>
+                  <Text color="error"> ✘</Text>
+                </Box>
+              )}
+            </Box>
+          ))}
+        </Box>
+      )}
+
+      <Box marginTop={1}>
+        <Text dimColor wrap="truncate-end">
+          {d.fileCount} file{d.fileCount === 1 ? '' : 's'} · {d.commandCount} command
+          {d.commandCount === 1 ? '' : 's'}
+        </Text>
+      </Box>
+    </Box>
+  )
+}
+
+const STATUS_WORD: Record<StepStatus, string> = { done: 'done', working: 'in progress', pending: 'not started', skipped: 'skipped' }
+
+const stepStatusLine = (s: Step, now: number) => {
+  const parts = [`${STEP_ICON[s.status]} ${STATUS_WORD[s.status]}`]
+  const time = stepTime(s, now)
+  if (time !== '') parts.push(time)
+  if (s.startedAt !== undefined) {
+    parts.push(s.doneAt !== undefined ? `${fmtClock(s.startedAt)} → ${fmtClock(s.doneAt)}` : `started ${fmtClock(s.startedAt)}`)
+  }
+  parts.push(`effort ${s.weight}/5`)
+  return parts.join(' · ')
+}
+
+// One step's tab: its status and timing, Claude's summary, then a timeline of its notes.
+function drawStep(Box: Ui['Box'], Text: Ui['Text'], plan: Plan | undefined, i: number, now: number) {
+  const s = plan?.steps[i]
+  if (plan === undefined || s === undefined) {
+    return (
+      <Box flexDirection="column" paddingX={1}>
+        <Text bold>This step is no longer on the board</Text>
+        <Text dimColor>A new task has replaced it. You can close this tab.</Text>
+      </Box>
+    )
+  }
+
+  const timeline = [
+    ...(s.startedAt !== undefined ? [{ at: s.startedAt, kind: 'Start', text: 'Step started', order: 0 }] : []),
+    ...(s.notes ?? []).map(note => ({ at: note.at, kind: 'Note', text: note.text, order: 1 })),
+    ...(s.doneAt !== undefined ? [{ at: s.doneAt, kind: s.status === 'skipped' ? 'Skip' : 'Done', text: s.status === 'skipped' ? 'Step skipped' : 'Step finished', order: 2 }] : []),
+  ].sort((a, b) => a.at - b.at || a.order - b.order)
+
+  return (
+    <Box flexDirection="column" paddingX={1}>
+      <Text bold>
+        Step {i + 1} of {plan.steps.length}: {s.title}
+      </Text>
+      <Text color={stepColor(s)} dimColor={stepColor(s) === undefined}>
+        {stepStatusLine(s, now)}
+      </Text>
+
+      <Box flexDirection="column" marginTop={1}>
+        <Text bold>Summary</Text>
+        {s.summary ? <Text>{s.summary}</Text> : <Text dimColor>{s.status === 'done' ? 'Claude left no summary for this step.' : 'Claude writes this when the step is done.'}</Text>}
+      </Box>
+
+      <Box flexDirection="column" marginTop={1}>
+        <Text bold>Timeline</Text>
+        {timeline.length === 0 && <Text dimColor>Nothing yet: this step hasn't started.</Text>}
+        {timeline.map((row, j) => (
+          <Box key={`row-${j}`} flexDirection="row">
+            <Box width={7} flexShrink={0}>
+              <Text dimColor tabular>
+                {fmtClock(row.at)}
+              </Text>
+            </Box>
+            <Box width={6} flexShrink={0}>
+              <Text color={row.kind === 'Note' ? 'suggestion' : undefined} dimColor={row.kind !== 'Note'}>
+                {row.kind}
+              </Text>
+            </Box>
+            <Box flexGrow={1} flexShrink={1}>
+              <Text>{row.text}</Text>
+            </Box>
+          </Box>
+        ))}
+        {timeline.length > 0 && (s.notes?.length ?? 0) === 0 && <Text dimColor>No notes on this step.</Text>}
+      </Box>
+    </Box>
+  )
+}
+
+// A message typed in a session's tab. The receiver sees it as coming from another session, so say who typed it.
+async function sendToSession($: EngineInterface, entry: MissionEntry, typed: string) {
+  const text = typed.trim()
+  if (text === '') return
+  const count = (await read($, sendStatusAtom))?.count ?? 0
+  const failed = (reason: string) => update($, sendStatusAtom, () => ({ to: entry.id, text: `Not sent: ${reason}`, isOk: false, count }))
+  try {
+    const sent = await $.session.send({
+      to: { sessionId: entry.id },
+      text: `From the person, typed in Mission control in another Claude session: ${text}`,
+    })
+    if (!sent.isDelivered) return await failed(sent.reason)
+    const at = fmtClock(await $.clock.now())
+    await update($, sendStatusAtom, () => ({ to: entry.id, text: `Sent at ${at}: ${clip(text, 60)}`, isOk: true, count: count + 1 }))
+  } catch (err) {
+    await failed(err instanceof Error ? err.message : 'the session could not be reached')
+  }
+}
+
 export const register: Register = on => {
   let lastNudgeAt = 0
   let ticks = 0
@@ -544,6 +858,18 @@ export const register: Register = on => {
       description: 'Open or close the live progress dashboard',
       immediate: true,
     })
+    await $.command.register({
+      name: 'quote',
+      description: 'Quote the text selected in the conversation into the prompt, to reply to it',
+      immediate: true,
+    })
+
+    // Only the fullscreen terminal answers cheaply; elsewhere /quote still works.
+    if (e.surface === 'terminal' && e.isInteractive) {
+      $.clock.every(SELECTION_POLL_MS, async () => {
+        await pollSelection($).catch(() => undefined)
+      })
+    }
 
     $.clock.every(TICK_MS, async () => {
       ticks += 1
@@ -628,6 +954,44 @@ export const register: Register = on => {
     }
     const opened = await openPane($, await read($, planAtom))
     return { text: opened.isPlaced ? 'Progress dashboard opened.' : `Progress dashboard is waiting: ${opened.reason}` }
+  })
+
+  on('command.run', { command: 'quote' }, async $ => {
+    const outcome = await quoteSelection($)
+    if (outcome === 'nothing') return { text: 'Nothing is selected. Select text in the conversation first.' }
+    if (outcome === 'blocked') return { text: "Couldn't quote it: the prompt box isn't available right now." }
+    return { text: 'Quoted the selection.' }
+  })
+
+  // ── Reply to selection: a button above the prompt while text is selected ──
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const selected = await read($, selectionAtom)
+    const band = await next(e)
+    if (selected === null || e.props.hasSurvey) return band
+
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const firstLine = selected.split('\n')[0]!.trim()
+
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row" gap={1}>
+          <Button
+            key="reply"
+            label="Reply to selection"
+            hotkey="r"
+            onPress={async () => {
+              if ((await quoteSelection($, selected)) === 'blocked') $.ui.toast("Couldn't quote it: the prompt box isn't available right now.")
+            }}
+          />
+          <Box flexShrink={1}>
+            <Text dimColor wrap="truncate-end">
+              {firstLine}
+            </Text>
+          </Box>
+        </Box>
+        {band}
+      </Box>
+    )
   })
 
   // Serves the board tool, and records edits and commands while a plan runs.
@@ -754,13 +1118,15 @@ export const register: Register = on => {
 
   // ── Mission control: every open session in one panel ────────────────────
   on('ui.render', { component: 'Pane', requestId: MISSION }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const sessions = await read($, sessionsAtom)
     const self = await read($, selfAtom)
     await read($, tickAtom)
     const now = await $.clock.now()
-    const cols = e.viewport?.columns ?? 80
+    const cols = e.props.bodyColumns
     const showsBar = cols >= 70
+    // Icon 2, project 17, bar 11, percent 5, detail 23, inside the padding.
+    const titleWidth = Math.max(6, cols - 2 - 2 - 17 - (showsBar ? 11 : 0) - 5 - 23 - 1)
 
     const count = (status: MissionStatus) => sessions.filter(s => statusOf(s) === status).length
     const summary = (['working', 'waiting', 'done', 'idle'] as const)
@@ -789,42 +1155,47 @@ export const register: Register = on => {
           {sessions.map(s => {
             const status = statusOf(s)
             const isSelf = s.id === self?.id
+            const project = clip(s.project, 16)
+            const title = clip(s.title ?? '—', titleWidth)
+            const pct = s.pct === undefined ? '' : `${s.pct}%`
+            const about = clip(`${detail(s)}${isSelf ? ' · this' : ''}`, 22)
             return (
-              <Box key={`session-${s.id}`} flexDirection="row" gap={1}>
-                <Box width={2} flexShrink={0}>
-                  <Text color={MISSION_COLOR[status]} dimColor={status === 'idle'}>
-                    {MISSION_ICON[status]}
-                  </Text>
-                </Box>
-                <Box width={16} flexShrink={0}>
-                  <Text bold={isSelf} wrap="truncate-end">
-                    {s.project}
-                  </Text>
-                </Box>
-                <Box flexGrow={1} flexShrink={1}>
-                  <Text wrap="truncate-end" dimColor={s.title === undefined}>
-                    {s.title ?? '—'}
-                  </Text>
-                </Box>
+              <Button
+                key={`session-${s.id}`}
+                plain
+                label={`Open ${s.project}`}
+                onPress={async () => {
+                  await refreshSessions($)
+                  await (isSelf ? openPane($, await read($, planAtom)) : openSession(s, $))
+                }}
+              >
+                <Text color={MISSION_COLOR[status]} dimColor={status === 'idle'}>
+                  {MISSION_ICON[status]}
+                </Text>
+                <Text> </Text>
+                <Text bold={isSelf}>{project}</Text>
+                <Text>{padding(17 - project.length)}</Text>
+                <Text dimColor={s.title === undefined}>{title}</Text>
+                <Text>{padding(titleWidth - title.length + 1)}</Text>
                 {showsBar && (
-                  <Box width={10} flexShrink={0}>
-                    <Text color={MISSION_COLOR[status]} dimColor={s.pct === undefined}>
-                      {bar(s.pct ?? 0, 10)}
-                    </Text>
-                  </Box>
-                )}
-                <Box width={5} flexShrink={0} justifyContent="flex-end">
-                  <Text bold>{s.pct === undefined ? '' : `${s.pct}%`}</Text>
-                </Box>
-                <Box width={18} flexShrink={0}>
-                  <Text dimColor wrap="truncate-end">
-                    {detail(s)}
-                    {isSelf ? ' · this' : ''}
+                  <Text color={MISSION_COLOR[status]} dimColor={s.pct === undefined}>
+                    {bar(s.pct ?? 0, 10)}
                   </Text>
-                </Box>
-              </Box>
+                )}
+                <Text>{padding(5 - pct.length + (showsBar ? 1 : 0))}</Text>
+                <Text bold>{pct}</Text>
+                <Text> </Text>
+                <Text dimColor>{about}</Text>
+              </Button>
             )
           })}
+          {sessions.length > 0 && (
+            <Box marginTop={1}>
+              <Text dimColor wrap="truncate-end">
+                Click a session to open it in a tab
+              </Text>
+            </Box>
+          )}
         </Box>
       </Box>
     )
@@ -832,13 +1203,10 @@ export const register: Register = on => {
 
   // ── the dashboard pane: a stepper timeline ─────────────────────────────
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const plan = await read($, planAtom)
     const activity = await read($, activityAtom)
     await read($, tickAtom)
-    const now = await $.clock.now()
-    const cols = e.viewport?.columns ?? 60
-    const rows = e.viewport?.rows ?? 24
 
     if (plan === null) {
       return (
@@ -849,127 +1217,97 @@ export const register: Register = on => {
       )
     }
 
-    const pct = percentOf(plan)
-    const eta = etaOf(plan, now)
-    const isDone = plan.finishedAt !== undefined
-    const elapsed = (plan.finishedAt ?? now) - plan.startedAt
-    const barWidth = Math.max(10, Math.min(40, cols - 10))
-    const textWidth = Math.max(10, cols - 22)
+    return drawDashboard(Box, Text, Button, {
+      plan,
+      fileCount: activity.files.length,
+      commandCount: activity.commands,
+      recent: activity.recent,
+      now: await $.clock.now(),
+      cols: e.props.bodyColumns,
+      rows: e.viewport?.rows ?? 24,
+      onStep: i => openStep(plan, i, $),
+    })
+  })
 
-    const summary = isDone
-      ? `${countDone(plan)} of ${plan.steps.length} steps · done in ${fmtDur(elapsed)}`
-      : `${countDone(plan)} of ${plan.steps.length} steps · ${fmtDur(elapsed)} elapsed` +
-        (eta === undefined ? '' : eta > 0 ? ` · ~${fmtDur(eta)} left` : ' · running over')
+  // ── the tabs opened by a click: a step, another session, another session's step ──
+  on('ui.render', { component: 'Pane' }, async ($, e, next) => {
+    const step = STEP_PANE.exec(e.requestId)
+    const sessionStep = SESSION_STEP_PANE.exec(e.requestId)
+    const session = SESSION_PANE.exec(e.requestId)
+    if (!step && !sessionStep && !session) return next(e)
 
-    // What the working step is doing right now: the last command or edit since it started.
-    const workingStep = plan.steps.find(s => s.status === 'working')
-    const lastAction = workingStep
-      ? [...activity.recent].reverse().find(r => r.at >= (workingStep.startedAt ?? 0) && r.kind !== 'Note' && r.kind !== 'Step')
-      : undefined
-    const running = lastAction ? `${lastAction.kind === 'Bash' ? 'running' : 'editing'}: ${recentText(lastAction)}` : undefined
+    const { Box, Button, Input, Text } = $.ui.resolve(e)
+    await read($, tickAtom)
+    const now = await $.clock.now()
 
-    // Fit the height: drop the connector lines first when the pane is short.
-    const recent = activity.recent.slice(-3).reverse()
-    const fixedRows = 5 + (recent.length > 0 ? recent.length + 2 : 0) + 2 + (running ? 1 : 0)
-    const hasConnectors = fixedRows + plan.steps.length * 2 + 1 <= rows
-    const stepColor = (s: Step) => (s.status === 'done' ? 'success' : s.status === 'working' ? 'claude' : undefined)
+    if (step) {
+      const plan = await read($, planAtom)
+      return drawStep(Box, Text, plan ?? undefined, Number(step[1]) - 1, now)
+    }
+
+    const sessions = await read($, sessionsAtom)
+    const entry = sessions.find(s => s.id === (sessionStep ? sessionStep[2] : session![1]))
+
+    if (entry === undefined) {
+      return (
+        <Box flexDirection="column" paddingX={1}>
+          <Text bold>This session has closed</Text>
+          <Text dimColor>It stopped reporting in, so there is nothing live to show. You can close this tab.</Text>
+        </Box>
+      )
+    }
+
+    if (sessionStep) return drawStep(Box, Text, entry.plan, Number(sessionStep[1]) - 1, now)
+
+    const status = statusOf(entry)
+    const sent = await read($, sendStatusAtom)
+    const sentHere = sent?.to === entry.id ? sent : null
 
     return (
-      <Box flexDirection="column" paddingX={1}>
-        <Text bold wrap="truncate-end">
-          {plan.title}
-        </Text>
-        <Box flexDirection="row" gap={1}>
-          <Text color={isDone ? 'success' : 'claude'}>{bar(pct, barWidth)}</Text>
-          <Text bold>{pct}%</Text>
+      <Box flexDirection="column">
+        <Box flexDirection="column" paddingX={1}>
+          <Text wrap="truncate-end">
+            <Text color={MISSION_COLOR[status]} dimColor={status === 'idle'}>
+              {MISSION_ICON[status]}
+            </Text>
+            <Text bold> {entry.project}</Text>
+            <Text dimColor> · {status === 'waiting' ? 'waiting for you' : status}</Text>
+          </Text>
+          <Input
+            key={`send-${sentHere?.count ?? 0}`}
+            label="Message"
+            placeholder="Send this session a message"
+            submitLabel="send"
+            onSubmit={typed => sendToSession($, entry, typed)}
+          />
+          {sentHere && (
+            <Text color={sentHere.isOk ? 'success' : 'error'} wrap="truncate-end">
+              {sentHere.text}
+            </Text>
+          )}
         </Box>
-        <Text dimColor wrap="truncate-end">
-          {summary}
-        </Text>
-
-        <Box flexDirection="column" marginTop={1}>
-          {plan.steps.map((s, i) => {
-            const isWorking = s.status === 'working'
-            const isQuiet = s.status === 'pending' || s.status === 'skipped'
-            const time = stepTime(s, now)
-            return (
-              <Box key={`step-${i}`} flexDirection="column">
-                <Box flexDirection="row">
-                  <Box width={3} flexShrink={0}>
-                    <Text color={stepColor(s)} dimColor={isQuiet}>
-                      {STEP_ICON[s.status]}
-                    </Text>
-                  </Box>
-                  <Box flexGrow={1} flexShrink={1}>
-                    <Text wrap="truncate-end" bold={isWorking} dimColor={isQuiet} strikethrough={s.status === 'skipped'}>
-                      {s.title}
-                    </Text>
-                  </Box>
-                  <Box width={9} flexShrink={0} justifyContent="flex-end">
-                    <Text dimColor={!isWorking} color={isWorking ? 'claude' : undefined} tabular>
-                      {time === '' ? '' : isWorking ? `${time}…` : time}
-                    </Text>
-                  </Box>
-                </Box>
-                {isWorking && running && (
-                  <Box flexDirection="row">
-                    <Box width={3} flexShrink={0}>
-                      <Text dimColor>│</Text>
-                    </Box>
-                    <Text dimColor wrap="truncate-end">
-                      └ {clip(running, textWidth)}
-                    </Text>
-                  </Box>
-                )}
-                {hasConnectors && <Text dimColor>│</Text>}
-              </Box>
-            )
-          })}
-          <Box flexDirection="row">
-            <Box width={3} flexShrink={0}>
-              <Text color={isDone ? 'success' : undefined} dimColor={!isDone}>
-                {isDone ? '✔' : '○'}
+        <Box marginTop={1}>
+          {entry.plan ? (
+            drawDashboard(Box, Text, Button, {
+              plan: entry.plan,
+              fileCount: entry.fileCount ?? 0,
+              commandCount: entry.commandCount ?? 0,
+              recent: entry.recent ?? [],
+              now,
+              cols: e.props.bodyColumns,
+              rows: (e.viewport?.rows ?? 24) - 4,
+              onStep: i => openSessionStep(entry, entry.plan!, i, $),
+            })
+          ) : (
+            <Box flexDirection="column" paddingX={1}>
+              <Text bold>{entry.title ?? 'No task on its board yet'}</Text>
+              <Text dimColor>
+                {entry.title
+                  ? `${entry.pct ?? 0}% · restart that session to see its steps here`
+                  : 'Its steps show here when it starts a multi-step task.'}
               </Text>
             </Box>
-            <Text dimColor={!isDone} color={isDone ? 'success' : undefined}>
-              Done
-            </Text>
-          </Box>
-        </Box>
-
-        {recent.length > 0 && (
-          <Box flexDirection="column" marginTop={1}>
-            <Text bold>Recent</Text>
-            {recent.map((item, i) => (
-              <Box key={`recent-${i}`} flexDirection="row">
-                <Box width={7} flexShrink={0}>
-                  <Text dimColor tabular>
-                    {fmtClock(item.at)}
-                  </Text>
-                </Box>
-                <Box width={6} flexShrink={0}>
-                  <Text color={item.kind === 'Note' ? 'suggestion' : item.kind === 'Step' ? 'claude' : undefined} dimColor={item.kind !== 'Note' && item.kind !== 'Step'}>
-                    {item.kind}
-                  </Text>
-                </Box>
-                <Box flexGrow={1} flexShrink={1}>
-                  <Text wrap="truncate-end">{clip(recentText(item), textWidth)}</Text>
-                </Box>
-                {item.isOk === false && (
-                  <Box width={2} flexShrink={0}>
-                    <Text color="error"> ✘</Text>
-                  </Box>
-                )}
-              </Box>
-            ))}
-          </Box>
-        )}
-
-        <Box marginTop={1}>
-          <Text dimColor wrap="truncate-end">
-            {activity.files.length} file{activity.files.length === 1 ? '' : 's'} · {activity.commands} command
-            {activity.commands === 1 ? '' : 's'}
-          </Text>
+          )}
         </Box>
       </Box>
     )
