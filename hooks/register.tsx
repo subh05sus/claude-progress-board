@@ -316,17 +316,24 @@ async function publishSelf($: EngineInterface) {
         recent: activity.recent.slice(-RECENT_SHARED).map(item => ({ ...item, text: clip(item.text, RECENT_TEXT_SHARED) })),
       }
     : entry
-  await $.store.set(STORE_PREFIX + self.id, shared).catch(() => $.store.set(STORE_PREFIX + self.id, entry))
+  // Mission control is a nicety: a store that can't be read or written (a file a
+  // crash left unreadable, say) must not fail the hook that called this.
+  await $.store
+    .set(STORE_PREFIX + self.id, shared)
+    .catch(() => $.store.set(STORE_PREFIX + self.id, entry))
+    .catch(() => undefined)
 }
 
 async function refreshSessions($: EngineInterface) {
   const now = await $.clock.now()
   const live: MissionEntry[] = []
-  for (const key of await $.store.keys()) {
+  // An unreadable store lists no sessions; it never fails the caller.
+  const keys = await $.store.keys().catch(() => [] as string[])
+  for (const key of keys) {
     if (!key.startsWith(STORE_PREFIX)) continue
-    const entry = (await $.store.get(key)) as MissionEntry | undefined
+    const entry = (await $.store.get(key).catch(() => undefined)) as MissionEntry | undefined
     if (!entry || typeof entry.updatedAt !== 'number') continue
-    if (now - entry.updatedAt > FORGET_MS) await $.store.delete(key)
+    if (now - entry.updatedAt > FORGET_MS) await $.store.delete(key).catch(() => undefined)
     else if (now - entry.updatedAt <= ALIVE_MS) live.push(entry)
   }
   live.sort((a, b) => STATUS_ORDER[statusOf(a)] - STATUS_ORDER[statusOf(b)] || a.project.localeCompare(b.project))
@@ -925,7 +932,7 @@ export const register: Register = on => {
 
   on('session.end', async ($, e, next) => {
     const self = await read($, selfAtom)
-    if (self !== null) await $.store.delete(STORE_PREFIX + self.id)
+    if (self !== null) await $.store.delete(STORE_PREFIX + self.id).catch(() => undefined)
     return next(e)
   })
 
@@ -996,7 +1003,16 @@ export const register: Register = on => {
 
   // Serves the board tool, and records edits and commands while a plan runs.
   on('tool.call', async ($, e, next) => {
-    if (e.tool === TOOL_FULL) return handleProgress($, e as unknown as ProgressArgs)
+    // Always answer the board's own tool. A hook that throws is skipped, and the
+    // engine then fails the call as "no hook answered this call", which hides
+    // what went wrong (in 0.6.1: a store file a crash had left unreadable).
+    if (e.tool === TOOL_FULL) {
+      try {
+        return await handleProgress($, e as unknown as ProgressArgs)
+      } catch (error) {
+        return { deny: `progress: the board failed to update: ${error instanceof Error ? error.message : String(error)}` }
+      }
+    }
 
     // Agents and todos for the HUD, whether or not a plan is on the board.
     const agentId = e.tool === 'Agent' ? (e.tool_use_id ?? `agent-${await $.clock.now()}`) : undefined

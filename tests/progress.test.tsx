@@ -291,3 +291,37 @@ test('the HUD adds the git branch, running agents and the todo in progress', asy
   expect(await text(/^ \(1\/3\)$/)).toBe(' (1/3)')
   await ui.unmount()
 })
+
+// A crash once left the store file unreadable: every store call threw, the hook was
+// skipped, and each board call failed as "no hook answered this call".
+test('the board still answers when the shared store cannot be read or written', async ($, on) => {
+  const broken = () => {
+    throw new Error('store file is unreadable')
+  }
+  on('store.get', broken)
+  on('store.set', broken)
+  on('store.delete', broken)
+  on('store.keys', broken)
+  on('session.id', () => ({ value: 'this-session' }))
+  on('clock.now', () => ({ value: now }))
+  on('clock.every', () => ({ value: undefined }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__progress-board__${e.name}` } }))
+  on('command.register', () => ({ value: { command: 'progress' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [] }))
+  on('session.cwd', () => ({ value: '/Users/me/projects/my-app' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', () => ({ result: {} }))
+  await $.session.start({ cwd: '/Users/me/projects/my-app', surface: 'terminal', isInteractive: true })
+
+  const planned = await $.tool.call({
+    tool: TOOL,
+    action: 'plan',
+    title: 'Revamp settings page',
+    steps: [{ title: 'Audit current pages' }, { title: 'New settings form' }],
+  })
+  expect(String(planned.result)).toContain('Progress 0% (0/2 steps)')
+
+  const done = await $.tool.call({ tool: TOOL, action: 'done', step: 1 })
+  expect(String(done.result)).toContain('Progress 50% (1/2 steps)')
+})
