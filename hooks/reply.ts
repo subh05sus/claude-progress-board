@@ -8,7 +8,7 @@ export const SELECTION_POLL_MS = 1000
 
 // The text the Reply button offers, or null to hide the button.
 const selectionAtom = atom({ plugin: 'progress-board', key: 'selection' } as const, null)
-// The selection last quoted. The engine keeps answering with it after the highlight clears, so
+// The selection last quoted or cleared. The engine keeps answering with it after the highlight clears, so
 // without this the button would come straight back after a press.
 const quotedAtom = atom({ plugin: 'progress-board', key: 'selectionQuoted' } as const, null)
 
@@ -44,4 +44,12 @@ export async function quoteSelection($: EngineInterface, fallback?: string): Pro
   await update($, quotedAtom, () => text)
   await update($, selectionAtom, () => null)
   return 'quoted'
+}
+
+// Hides the Reply bar for this selection. Mods can't clear the transcript highlight itself, so the
+// bar stays away until a different selection is made, the same way it does after a quote.
+export async function dismissSelection($: EngineInterface, shown: string) {
+  const text = cleaned((await $.ui.selection())?.text) ?? shown
+  await update($, quotedAtom, () => text)
+  await update($, selectionAtom, () => null)
 }

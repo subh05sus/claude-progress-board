@@ -65,7 +65,7 @@ Each session tab has a message box: type and press Enter, and it shows `Sent atâ
 
 ## Reply to selection
 
-Select text in the conversation with the mouse and a **Reply to selection** button appears above the prompt, showing the first line of what you selected. Press it, or run `/quote`, and the text lands in your prompt as a `> quote`, ready to reply under.
+Select text in the conversation with the mouse and a **Reply to selection** button appears above the prompt, showing the first line of what you selected. Press it, or run `/quote`, and the text lands in your prompt as a `> quote`, ready to reply under. Press **Clear selection** to hide the button until you select something else.
 
 The button sits above the prompt, not next to the selected text, because plugins can't draw at the selection. It can take up to a second to appear, since the plugin checks for a selection once a second. It needs Claude Code's fullscreen mode (`"tui": "fullscreen"` in settings). On other surfaces, use `/quote` where the selection is available.
 

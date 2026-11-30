@@ -25,7 +25,7 @@ import {
   shortModel,
   updateTask,
 } from './hud'
-import { pollSelection, quoteSelection, SELECTION_POLL_MS } from './reply'
+import { dismissSelection, pollSelection, quoteSelection, SELECTION_POLL_MS } from './reply'
 
 const PLUGIN = 'progress-board'
 const PANE = 'progress'
@@ -990,6 +990,7 @@ export const register: Register = on => {
               if ((await quoteSelection($, selected)) === 'blocked') $.ui.toast("Couldn't quote it: the prompt box isn't available right now.")
             }}
           />
+          <Button key="clear-selection" label="Clear selection" hotkey="x" onPress={() => dismissSelection($, selected)} />
           <Box flexShrink={1}>
             <Text dimColor wrap="truncate-end">
               {firstLine}
