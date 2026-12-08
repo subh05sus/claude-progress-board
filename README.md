@@ -23,6 +23,7 @@ A live progress dashboard inside the Claude Code terminal. Instead of asking Cla
 - **Mission control**: the **Sessions** button (or `/sessions`) opens a panel listing every open Claude Code session on your computer: project, current task, progress, the step it's on, and whether it's working, waiting for you, done or idle.
 - **Step tabs**: click a step to read its summary, timing and notes in a new tab.
 - **Session tabs**: click a session in Mission control to watch it live in a new tab and send it a message.
+- **Edit the plan**: the ✎ button under the dashboard opens the plan to rename, reorder, add, remove or skip steps; Claude follows it from its next step.
 - **Reply to selection**: select text in the conversation to quote it into your prompt.
 - **Opens by itself** when Claude starts a task with 3 or more steps, if the terminal is wide enough (about 144 columns); otherwise use the button or `/progress`.
 
@@ -52,6 +53,23 @@ Timeline
 ```
 
 Claude writes the summary when it marks a step done, and each note is saved with its time on the step in progress. A step keeps its latest 20 notes. Starting a new task closes the tabs of the old task's steps.
+
+## Editing the plan
+
+While a task runs, the dashboard has a **✎ Edit plan** button in its bottom-right corner (or press `e`). It opens the
+plan in a tab as one field, one step a line, its status in brackets:
+
+```
+[x] Build
+[>] Test
+[ ] Write the docs
+[-] Benchmarks
+```
+
+Rename, reorder, add or delete lines, or change a bracket (`[x]` done, `[>]` in progress, `[ ]` to do, `[-]` skip),
+then press Enter. The board shows the new plan at once; a step whose title is unchanged keeps its times, notes and
+summary. Claude gets the new plan and what changed: while it works, with the result of its next tool call, so it
+changes course without being stopped; when it's idle, as your prompt.
 
 ## Session tabs
 

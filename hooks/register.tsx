@@ -29,6 +29,7 @@ import { dismissSelection, pollSelection, quoteSelection, SELECTION_POLL_MS } fr
 
 const PLUGIN = 'progress-board'
 const PANE = 'progress'
+const EDIT_PANE = 'edit-plan'
 const MISSION = 'mission'
 const STORE_PREFIX = 'session:'
 const ALIVE_MS = 60 * 1000
@@ -69,6 +70,10 @@ const workingAtom = atom({ plugin: 'progress-board', key: 'isWorking' } as const
 const hudAtom = atom({ plugin: 'progress-board', key: 'hud' } as const, { agents: [], todos: [] } as Hud, { shape: 'hud-1' })
 const selectionAtom = atom({ plugin: 'progress-board', key: 'selection' } as const, null)
 const sendStatusAtom = atom({ plugin: 'progress-board', key: 'sendStatus' } as const, null)
+// The person's edit of the plan, waiting for Claude's next tool call while a turn runs.
+const pendingEditAtom = atom({ plugin: 'progress-board', key: 'pendingEdit' } as const, null as string | null)
+// What the last save of the edit tab did, and how many saves there were (a new field after each).
+const editStatusAtom = atom({ plugin: 'progress-board', key: 'editStatus' } as const, null as { text: string; isOk: boolean; count: number } | null)
 
 type Action = 'plan' | 'start' | 'done' | 'skip' | 'add' | 'note' | 'finish'
 
@@ -227,6 +232,8 @@ const addRecent = ($: EngineInterface, item: ActivityItem) =>
 
 const openPane = ($: EngineInterface, plan: Plan | null) =>
   $.ui.open({ id: PANE, title: plan ? `Progress · ${plan.project}` : 'Progress' })
+
+const openEdit = ($: EngineInterface) => $.ui.open({ id: EDIT_PANE, title: 'Edit plan', focus: true })
 
 const isPaneOpen = async ($: EngineInterface, id = PANE) => (await $.ui.panes()).some(p => p.id === id)
 
@@ -603,6 +610,55 @@ function drawHud(Box: Ui['Box'], Text: Ui['Text'], hud: Hud, now: number) {
   )
 }
 
+// ── editing the plan: one step a line, its status in brackets ──
+const EDIT_MARK: Record<StepStatus, string> = { done: 'x', working: '>', pending: ' ', skipped: '-' }
+const MARK_STATUS: Record<string, StepStatus> = { x: 'done', X: 'done', '>': 'working', ' ': 'pending', '': 'pending', '-': 'skipped' }
+const EDIT_WORD: Record<StepStatus, string> = { done: 'done', working: 'in progress', pending: 'to do', skipped: 'skipped' }
+
+/** The plan as the edit field holds it: `[x] Build`, one step a line. */
+const planToText = (plan: Plan) => plan.steps.map(s => `[${EDIT_MARK[s.status]}] ${s.title}`).join('\n')
+
+/**
+ * The plan the person typed, read against the one on the board: a step whose title is unchanged keeps its weight,
+ * times, notes and summary; its bracket sets its status. With what changed, in words for Claude.
+ */
+function applyPlanText(text: string, old: Plan, now: number): { plan: Plan; changes: string[] } | { error: string } {
+  const lines = text.split('\n').map(l => l.trim()).filter(l => l !== '')
+  if (lines.length === 0) return { error: 'A plan needs at least one step.' }
+  const unused = old.steps.map((s, i) => ({ s, i }))
+  const kept: number[] = []
+  const changes: string[] = []
+  const steps: Step[] = lines.map(line => {
+    const m = /^\[(.?)\]\s*(.*)$/.exec(line)
+    const status = m ? (MARK_STATUS[m[1]!] ?? 'pending') : 'pending'
+    const title = clip((m ? m[2]! : line).trim() || 'Untitled step', 80)
+    const at = unused.findIndex(u => u.s.title === title)
+    if (at === -1) {
+      changes.push(`added "${title}"`)
+      return { title, weight: 1, status, ...(status !== 'pending' && { startedAt: now }), ...(status === 'done' && { doneAt: now }) }
+    }
+    const [{ s, i }] = unused.splice(at, 1)
+    kept.push(i)
+    if (s.status !== status) changes.push(`marked "${title}" ${EDIT_WORD[status]}`)
+    return {
+      ...s,
+      status,
+      ...(status === 'working' && s.startedAt === undefined && { startedAt: now }),
+      ...(status === 'done' && s.doneAt === undefined && { doneAt: now }),
+    }
+  })
+  for (const { s } of unused) changes.push(`removed "${s.title}"`)
+  if (kept.some((i, k) => k > 0 && i < kept[k - 1]!)) changes.push('changed the order')
+  return { plan: { ...old, steps, updatedAt: now }, changes }
+}
+
+/** What Claude reads about the person's edit. */
+const editMessage = (plan: Plan, changes: string[]) =>
+  [
+    `The person edited your plan "${plan.title}" on the progress board (${changes.join('; ')}). Follow this plan from your next step. The board already shows it, so don't post it again; use these step numbers from now on:`,
+    ...plan.steps.map((s, i) => `${i + 1}. ${s.title} (${EDIT_WORD[s.status]})`),
+  ].join('\n')
+
 type Dashboard = {
   plan: Plan
   fileCount: number
@@ -840,6 +896,39 @@ async function sendToSession($: EngineInterface, entry: MissionEntry, typed: str
   }
 }
 
+// Saves the person's edit: the board shows it at once, and Claude gets it with its next tool call, or as the person's
+// prompt when it isn't working.
+async function saveEdit($: EngineInterface, typed: string) {
+  const plan = await read($, planAtom)
+  const count = (await read($, editStatusAtom))?.count ?? 0
+  const say = (text: string, isOk: boolean) => update($, editStatusAtom, () => ({ text, isOk, count: isOk ? count + 1 : count }))
+  if (plan === null || plan.finishedAt !== undefined) return say('There is no task in progress to edit.', false)
+  const now = await $.clock.now()
+  const edited = applyPlanText(typed, plan, now)
+  if ('error' in edited) return say(edited.error, false)
+  if (edited.changes.length === 0) return say('Nothing changed.', false)
+  await update($, planAtom, () => edited.plan)
+  await update($, activityAtom, a => ({
+    ...a,
+    recent: [...a.recent, { at: now, kind: 'Note', text: `You edited the plan: ${edited.changes.join('; ')}` } as ActivityItem].slice(-RECENT_MAX),
+  }))
+  const message = editMessage(edited.plan, edited.changes)
+  if (await read($, workingAtom)) {
+    await update($, pendingEditAtom, () => message)
+    await say(`Saved at ${fmtClock(now)}. Claude gets it with its next step.`, true)
+  } else {
+    await $.prompt.submit({ text: message, asUser: true })
+    await say(`Sent to Claude at ${fmtClock(now)}.`, true)
+  }
+}
+
+/** The person's edit of the plan, once: handed to Claude with a tool call's result. */
+async function takePendingEdit($: EngineInterface): Promise<string | null> {
+  const pending = await read($, pendingEditAtom)
+  if (pending !== null) await update($, pendingEditAtom, () => null)
+  return pending
+}
+
 export const register: Register = on => {
   let lastNudgeAt = 0
   let ticks = 0
@@ -1009,7 +1098,9 @@ export const register: Register = on => {
     // what went wrong (in 0.6.1: a store file a crash had left unreadable).
     if (e.tool === TOOL_FULL) {
       try {
-        return await handleProgress($, e as unknown as ProgressArgs)
+        const answered: { deny?: string; context?: string[] } = await handleProgress($, e as unknown as ProgressArgs)
+        const edit = e.agentId === undefined && answered.deny === undefined ? await takePendingEdit($) : null
+        return edit ? { ...answered, context: [...(answered.context ?? []), edit] } : answered
       } catch (error) {
         return { deny: `progress: the board failed to update: ${error instanceof Error ? error.message : String(error)}` }
       }
@@ -1037,6 +1128,12 @@ export const register: Register = on => {
       await addTask($, { id, content: e.subject, status: 'pending' })
     } else if (e.tool === 'TaskUpdate' && ran.deny === undefined && ran.isError !== true) {
       await updateTask($, e.taskId, e.status, e.subject)
+    }
+
+    // The person's edit of the plan reaches Claude with this result.
+    if (e.agentId === undefined && ran.deny === undefined) {
+      const edit = await takePendingEdit($)
+      if (edit) return { ...ran, context: [...(ran.context ?? []), edit] }
     }
 
     const plan = await read($, planAtom)
@@ -1234,16 +1331,66 @@ export const register: Register = on => {
       )
     }
 
-    return drawDashboard(Box, Text, Button, {
+    const isRunning = plan.finishedAt === undefined
+    const board = drawDashboard(Box, Text, Button, {
       plan,
       fileCount: activity.files.length,
       commandCount: activity.commands,
       recent: activity.recent,
       now: await $.clock.now(),
       cols: e.props.bodyColumns,
-      rows: e.viewport?.rows ?? 24,
+      rows: (e.viewport?.rows ?? 24) - (isRunning ? 1 : 0),
       onStep: i => openStep(plan, i, $),
     })
+    if (!isRunning) return board
+    return (
+      <Box flexDirection="column">
+        {board}
+        <Box flexDirection="row" justifyContent="flex-end" paddingX={1}>
+          <Button key="edit-plan" label="✎ Edit plan" hotkey="e" onPress={() => openEdit($)} />
+        </Box>
+      </Box>
+    )
+  })
+
+  // ── the person's edit of the plan, for Claude to follow ──
+  on('ui.render', { component: 'Pane', requestId: EDIT_PANE }, async ($, e) => {
+    const { Box, Input, Text } = $.ui.resolve(e)
+    const plan = await read($, planAtom)
+    const status = await read($, editStatusAtom)
+    if (plan === null || plan.finishedAt !== undefined) {
+      return (
+        <Box flexDirection="column" paddingX={1}>
+          <Text bold>No task to edit</Text>
+          <Text dimColor>A plan can be edited while Claude works on it. You can close this tab.</Text>
+        </Box>
+      )
+    }
+    return (
+      <Box flexDirection="column" paddingX={1}>
+        <Text bold wrap="truncate-end">
+          Edit the plan · {plan.title}
+        </Text>
+        <Text dimColor wrap="wrap">
+          One step a line: [x] done · [&gt;] in progress · [ ] to do · [-] skip. Rename, reorder, add or delete lines, then
+          press Enter; Claude follows it from its next step.
+        </Text>
+        <Input
+          key={`edit-${status?.count ?? 0}`}
+          label="Plan"
+          rows={Math.min(16, plan.steps.length + 3)}
+          value={planToText(plan)}
+          submitLabel="send to Claude"
+          autoFocus
+          onSubmit={typed => saveEdit($, typed)}
+        />
+        {status && (
+          <Text color={status.isOk ? 'success' : 'error'} wrap="truncate-end">
+            {status.text}
+          </Text>
+        )}
+      </Box>
+    )
   })
 
   // ── the tabs opened by a click: a step, another session, another session's step ──

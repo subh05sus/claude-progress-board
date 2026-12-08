@@ -228,3 +228,51 @@ test('this session shares its plan so other sessions can draw it', async ($, on)
   const entry = world.kept.get('session:this-session') as { plan?: { steps: Array<{ notes?: Array<{ text: string }> }> } }
   expect(entry.plan?.steps[0]?.notes?.[0]?.text).toBe('Shared note')
 })
+
+test('the pen opens the plan to edit; a save redraws the board and reaches Claude', async ($, on) => {
+  const world = engine(on)
+  const prompts: Array<{ text: string; asUser?: boolean }> = []
+  const answer = (_: unknown, e: { text: string; origin: unknown }) => {
+    prompts.push({ text: e.text, asUser: (e as { asUser?: boolean }).asUser ?? (e.origin as { asUser?: boolean } | undefined)?.asUser })
+    return { text: e.text }
+  }
+  on('prompt.submit', { plugin: '*' }, answer)
+  on('prompt.submit', answer)
+  await $.session.start(START)
+  await plan($)
+  await $.tool.call({ tool: TOOL, action: 'start', step: 1 })
+
+  const board = await $.ui.mount(pane('progress'))
+  await board.press({ key: 'edit-plan' })
+  expect(world.opened).toEqual(expect.arrayContaining(['edit-plan']))
+  await board.unmount()
+
+  const edit = await $.ui.mount(pane('edit-plan'))
+  expect(String((await edit.find({ key: 'edit-0' }))?.props?.value ?? '')).toContain('[>] Build')
+
+  await edit.input({ key: 'edit-0', text: '' })
+  expect((await edit.find({ type: 'Text', text: /at least one step/ }))?.text).toBe('A plan needs at least one step.')
+
+  // Claude is idle: the edit goes as the person's own prompt.
+  await edit.input({ key: 'edit-0', text: '[>] Build\n[ ] Test\n[ ] Write the docs' })
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]!.asUser).toBe(true)
+  expect(prompts[0]!.text).toContain('added "Write the docs"')
+  expect(prompts[0]!.text).toContain('3. Write the docs (to do)')
+  expect(await edit.find({ type: 'Text', text: /^Sent to Claude at / })).toBeDefined()
+
+  // Claude is working: the next edit waits for its next tool call, and goes once.
+  await $.prompt.submit({ text: 'keep going' })
+  await edit.input({ key: 'edit-1', text: '[>] Build\n[ ] Write the docs\n[-] Test' })
+  expect(await edit.find({ type: 'Text', text: /next step\.$/ })).toBeDefined()
+  await edit.unmount()
+  const ran = JSON.stringify(await $.tool.call({ tool: 'Bash', command: 'ls' }))
+  expect(ran).toContain('The person edited your plan')
+  expect(ran).toContain('marked \\"Test\\" skipped')
+  expect(ran).toContain('changed the order')
+  expect(JSON.stringify(await $.tool.call({ tool: 'Bash', command: 'ls' }))).not.toContain('edited your plan')
+
+  const after = await $.ui.mount(pane('progress'))
+  expect(await after.find({ key: 'open-step-2' })).toBeDefined()
+  await after.unmount()
+})
